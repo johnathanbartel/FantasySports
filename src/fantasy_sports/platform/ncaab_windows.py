@@ -14,9 +14,11 @@ the number of windows and two costs pulling in opposite directions:
   with every player on a different team expects ``10 * s`` surplus games in that window.  The season's surplus is
   the sum over its windows.
 
-More windows mean more empty slots; fewer windows mean more surplus games.  Neither number is fixed by the
-platform: :func:`window_curve` reports the curve for a range of window counts and the season (or the users)
-picks a point on it.
+More windows mean more empty slots; fewer windows mean more surplus games.  :func:`window_curve` reports the
+curve for a range of window counts, and each NCAAB season has one platform-wide window plan shared by every
+NCAAB league (default ``DEFAULT_WINDOW_COUNT = 28`` windows; leagues do not choose their own window count).
+The season's plan is published and frozen before the season's first lock, and a postponed game counts in
+whichever frozen window holds its new start time (see :func:`window_for_game`).
 
 Time conventions
 ----------------
@@ -43,6 +45,7 @@ from typing import Iterable, Sequence
 
 STARTER_SLOTS = 5      # PG, SG, SF, PF, C
 ROSTER_SIZE = 10       # 5 starters + 5 bench
+DEFAULT_WINDOW_COUNT = 28  # settled rule 5: one plan per NCAAB season, 28 windows by default
 COST_DECIMALS = 9      # plans whose costs agree to this many decimals are a tie (see optimize_windows)
 FANTASY_DAY_START_HOUR = 4
 
@@ -411,3 +414,118 @@ def window_curve(rows: Iterable[GameRow], team_ids: Iterable[int], start_et: dt.
             plans[n] = plan
         out.append(curve_point(plan, starters))
     return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Frozen plan and game-to-window mapping (settled rule 5)
+# ---------------------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class FrozenWindow:
+    """One window in a frozen NCAAB season plan: half-open Eastern interval ``[start_et, end_et)``."""
+    window_index: int        # 1-based position in the season plan
+    start_et: dt.datetime    # naive US Eastern, inclusive
+    end_et: dt.datetime      # naive US Eastern, exclusive
+
+    def __post_init__(self) -> None:
+        if self.window_index < 1:
+            raise ValueError("window_index must be >= 1")
+        if self.start_et.tzinfo is not None or self.end_et.tzinfo is not None:
+            raise ValueError("FrozenWindow bounds must be naive US Eastern datetimes")
+        if self.end_et <= self.start_et:
+            raise ValueError("FrozenWindow end_et must be after start_et")
+
+
+@dataclass(frozen=True)
+class FrozenWindowPlan:
+    """Immutable snapshot of a frozen NCAAB season window plan.
+
+    One plan per season, shared by every NCAAB league (settled rule 5).  Windows are 1-indexed, ascending,
+    and contiguous: ``windows[i].end_et == windows[i + 1].start_et``.
+    """
+    season: int
+    windows: tuple[FrozenWindow, ...]
+    frozen_at: dt.datetime
+
+    def __post_init__(self) -> None:
+        if not self.windows:
+            raise ValueError("FrozenWindowPlan must contain at least one window")
+        if self.frozen_at is None:
+            raise ValueError("FrozenWindowPlan requires frozen_at")
+        for expected_idx, w in enumerate(self.windows, start=1):
+            if not isinstance(w, FrozenWindow):
+                raise TypeError("windows must contain FrozenWindow instances")
+            if w.window_index != expected_idx:
+                raise ValueError(f"window_index must be contiguous 1..N (expected {expected_idx}, got {w.window_index})")
+        for prev, nxt in zip(self.windows, self.windows[1:]):
+            if prev.end_et != nxt.start_et:
+                raise ValueError(
+                    f"windows must be contiguous (window {prev.window_index} ends {prev.end_et}, "
+                    f"window {nxt.window_index} starts {nxt.start_et})"
+                )
+
+    @property
+    def window_count(self) -> int:
+        return len(self.windows)
+
+    @property
+    def start_et(self) -> dt.datetime:
+        return self.windows[0].start_et
+
+    @property
+    def end_et(self) -> dt.datetime:
+        return self.windows[-1].end_et
+
+    @classmethod
+    def from_window_plan(cls, season: int, plan: WindowPlan, frozen_at: dt.datetime) -> FrozenWindowPlan:
+        """Build a :class:`FrozenWindowPlan` from an optimizer :class:`WindowPlan`."""
+        return cls(
+            season=season,
+            frozen_at=frozen_at,
+            windows=tuple(
+                FrozenWindow(window_index=i, start_et=w.start, end_et=w.end)
+                for i, w in enumerate(plan.per_window, start=1)
+            ),
+        )
+
+
+def _game_start_to_eastern(game_start: dt.datetime | str, *, is_utc: bool) -> dt.datetime:
+    if isinstance(game_start, str):
+        return to_eastern(parse_utc_iso(game_start))
+    if not isinstance(game_start, dt.datetime):
+        raise TypeError("game_start must be a datetime or ISO-8601 string")
+    if game_start.tzinfo is not None:
+        utc_naive = (game_start - game_start.utcoffset()).replace(tzinfo=None)
+        return to_eastern(utc_naive)
+    return to_eastern(game_start) if is_utc else game_start
+
+
+def window_for_game(
+    plan: FrozenWindowPlan,
+    game_start: dt.datetime | str,
+    *,
+    is_utc: bool = True,
+) -> FrozenWindow | None:
+    """Return the frozen window holding ``game_start`` (including a postponed game's new start time), or ``None``.
+
+    Each window covers the half-open Eastern interval ``[start_et, end_et)``: a game starting exactly on a
+    boundary between two windows belongs to the later window, and a game before the first window's start or
+    at/after the last window's end is outside every window and returns ``None``.
+
+    ``game_start`` may be an ISO-8601 string (converted via :func:`parse_utc_iso` + :func:`to_eastern`), a
+    timezone-aware ``datetime`` (converted to Eastern), or a naive ``datetime`` (treated as UTC when
+    ``is_utc=True``, the default matching :class:`GameRow`, or as US Eastern when ``is_utc=False``).
+    """
+    if not isinstance(plan, FrozenWindowPlan):
+        raise TypeError("window_for_game requires a FrozenWindowPlan")
+    start_et = _game_start_to_eastern(game_start, is_utc=is_utc)
+    if start_et < plan.start_et or start_et >= plan.end_et:
+        return None
+    starts = [w.start_et for w in plan.windows]
+    idx = bisect.bisect_right(starts, start_et) - 1
+    if idx < 0:
+        return None
+    candidate = plan.windows[idx]
+    if candidate.start_et <= start_et < candidate.end_et:
+        return candidate
+    return None

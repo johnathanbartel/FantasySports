@@ -48,6 +48,7 @@ from fantasy_sports.platform.db.models.core import (  # noqa: F401
     WeeklyContestSlot,
 )
 from fantasy_sports.platform.db.models.chat import ChatMessage, ChatReadMarker  # noqa: F401
+from fantasy_sports.platform.db.models.ncaab_windows import NcaabWindow, NcaabWindowPlan  # noqa: F401
 from fantasy_sports.platform.db.models.offline_draft import (  # noqa: F401
     OfflineDraftSession,
     OfflineTeamClaim,
