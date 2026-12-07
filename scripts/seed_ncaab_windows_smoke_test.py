@@ -305,6 +305,52 @@ for s, (rows, teams, start, end) in seasons.items():
     print(f"g. {curve.SEASON_LABELS[s]}: full-season window covers all {len(played)} teams that played "
           f"({len(played)}/{len(teams)} of the D1 list): ok")
 
+# ---------------------------------------------------------------------------------------------------------------
+# h. Pure frozen-plan game mapping (settled rule 5: boundaries and postponements)
+# ---------------------------------------------------------------------------------------------------------------
+check(nw.DEFAULT_WINDOW_COUNT == 28, f"default window count is 28, got {nw.DEFAULT_WINDOW_COUNT}")
+rows_26, teams_26, start_26, end_26 = seasons[2026]
+grid_26 = nw.build_grid(start_26, end_26, 4)
+cov_26 = nw.coverage_table(rows_26, teams_26, grid_26, max_hours=MAX_H)
+plan_28 = nw.optimize_windows(cov_26, nw.DEFAULT_WINDOW_COUNT, min_hours=MIN_H, max_hours=MAX_H, step_hours=4)
+frozen_26 = nw.FrozenWindowPlan.from_window_plan(2026, plan_28, frozen_at=D(2025, 11, 1, 12, 0))
+check(frozen_26.window_count == 28, "frozen plan has 28 windows")
+
+# Exact start of window 1 belongs to window 1; 1 second before is None.
+w1 = frozen_26.windows[0]
+check(nw.window_for_game(frozen_26, w1.start_et, is_utc=False) == w1, "exact start of window 1 -> window 1")
+check(nw.window_for_game(frozen_26, w1.start_et - dt.timedelta(seconds=1), is_utc=False) is None, "before window 1 -> None")
+
+# Exact boundary between window k and window k+1 belongs to window k+1; 1 second before belongs to window k.
+for prev_w, next_w in zip(frozen_26.windows, frozen_26.windows[1:]):
+    check(nw.window_for_game(frozen_26, prev_w.end_et - dt.timedelta(seconds=1), is_utc=False) == prev_w,
+          f"1s before boundary {prev_w.window_index}/{next_w.window_index} -> {prev_w.window_index}")
+    check(nw.window_for_game(frozen_26, prev_w.end_et, is_utc=False) == next_w,
+          f"exact boundary {prev_w.window_index}/{next_w.window_index} -> {next_w.window_index}")
+
+# Exact end of last window and after season end -> None.
+w_last = frozen_26.windows[-1]
+check(nw.window_for_game(frozen_26, w_last.end_et, is_utc=False) is None, "exact end of last window -> None")
+check(nw.window_for_game(frozen_26, w_last.end_et + dt.timedelta(days=3), is_utc=False) is None, "after season -> None")
+
+# Postponed game moving from window 5 to window 12, via naive UTC, aware UTC, and ISO string.
+w5, w12 = frozen_26.windows[4], frozen_26.windows[11]
+orig_et = w5.start_et + dt.timedelta(hours=15)
+postponed_et = w12.start_et + dt.timedelta(hours=15)
+# Both are in EST (UTC = ET + 5h).
+orig_utc = orig_et + 5 * H
+postponed_utc = postponed_et + 5 * H
+check(nw.window_for_game(frozen_26, orig_utc) == w5, "original game maps to window 5 (naive UTC)")
+check(nw.window_for_game(frozen_26, postponed_utc) == w12, "postponed game maps to window 12 (naive UTC)")
+check(nw.window_for_game(frozen_26, postponed_utc.strftime("%Y-%m-%dT%H:%M:%SZ")) == w12, "postponed game ISO Z")
+check(nw.window_for_game(frozen_26, postponed_utc.replace(tzinfo=dt.timezone.utc)) == w12, "postponed game aware UTC")
+try:
+    nw.window_for_game(plan_28, orig_utc)  # type: ignore[arg-type]
+    check(False, "window_for_game must refuse a non-frozen WindowPlan")
+except TypeError:
+    check(True, "window_for_game refuses non-frozen WindowPlan")
+print("h. FrozenWindowPlan + window_for_game (boundaries, postponements, outside season, UTC/ISO): ok")
+
 print()
 print("runtime per season (coverage + curve for N=24/28/31/34, 4h grid): "
       + ", ".join(f"{curve.SEASON_LABELS[s]} {t:.2f}s" for s, t in runtimes.items()))
