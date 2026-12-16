@@ -3300,6 +3300,8 @@ async function renderChat() {
 // ---- start ------------------------------------------------------------------------------------------------------
 async function start() {
   if (!LEAGUE_ID) { showError('Missing league_id.'); return; }
+  // Say so while the first calls run: after a quiet spell the server catches the league up first, and an empty box looks broken.
+  $('content').innerHTML = '<p class="muted">Loading your league...</p>';
   const session = await FSC.current();
   FSC.renderNav('nav-auth');
 
@@ -3310,6 +3312,7 @@ async function start() {
     const users = await fetch('/users').then(r => r.json()).catch(() => []);
     $('signin-select').innerHTML = users.map(u => `<option value="${u.id}">${esc(u.display_name)}</option>`).join('');
     $('signin-btn').onclick = async () => { await FSC.signIn(Number($('signin-select').value)); location.reload(); };
+    $('content').innerHTML = '';
     showError('Sign in to view the league.');
     return;
   }
@@ -3335,7 +3338,7 @@ async function start() {
   const want = params.get('tab');
   await go(tabList().some(([id]) => id === want) ? want : 'home');
 }
-start().catch(e => showError(`Failed to load: ${e.message}`));
+start().catch(e => { $('content').innerHTML = ''; showError(`Failed to load: ${e.message}`); });
 </script>
 </body>
 </html>

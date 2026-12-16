@@ -17,7 +17,11 @@ import datetime
 import json
 import logging
 import math
+import os
+import threading
+import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
@@ -720,12 +724,15 @@ def sync_nhl_roster_callups(db: Session, nhl: Universe, teams: list[RealTeam] | 
         ).filter(DraftableAsset.asset_type == "player", Player.external_ref.isnot(None)).all()
     }
 
+    # Read all the rosters at once rather than one after another: 32 teams in a row took up to 32 x the timeout when the
+    # NHL API was slow, and the league pages waited for every one of them.
+    wanted = [t for t in teams if t.external_ref]
+    with ThreadPoolExecutor(max_workers=min(8, len(wanted) or 1)) as pool:
+        rosters = list(pool.map(lambda t: _fetch_json(ROSTER_URL.format(team=t.external_ref)), wanted))
+
     activated_count = 0
     birth_dates_set = 0
-    for team in teams:
-        if not team.external_ref:
-            continue
-        roster_data = _fetch_json(ROSTER_URL.format(team=team.external_ref))
+    for team, roster_data in zip(wanted, rosters):
         if not roster_data:
             continue
 
@@ -775,6 +782,25 @@ def sync_nhl_roster_callups(db: Session, nhl: Universe, teams: list[RealTeam] | 
     if activated_count or birth_dates_set:
         db.commit()
     return activated_count
+
+
+ROSTER_SYNC_MIN_INTERVAL = datetime.timedelta(hours=1)
+_roster_sync_lock = threading.Lock()
+_roster_sync_last_attempt: datetime.datetime | None = None
+
+
+def sync_nhl_roster_callups_if_stale(db: Session, nhl: Universe,
+                                     min_interval: datetime.timedelta = ROSTER_SYNC_MIN_INTERVAL) -> int | None:
+    """sync_nhl_roster_callups(), but at most once per min_interval per server process (a failed or empty read counts,
+    so a slow NHL API isn't asked again on every page view). Call-ups change a few times a day at most, and every
+    league page read used to fetch all 32 rosters. Returns None when skipped."""
+    global _roster_sync_last_attempt
+    now = datetime.datetime.utcnow()
+    with _roster_sync_lock:
+        if _roster_sync_last_attempt is not None and now - _roster_sync_last_attempt < min_interval:
+            return None
+        _roster_sync_last_attempt = now
+    return sync_nhl_roster_callups(db, nhl)
 
 
 _SCHEDULE_VERIFIED: dict[tuple, float] = {}
@@ -848,10 +874,15 @@ def _ingest_recent(db: Session, dg: SeriesDailyGame, day: datetime.date, now_utc
         return False
 
 
-def _sync_window_rows(db: Session, league_id: int, nhl: Universe, today_et: datetime.date, only_game_id: int | None = None) -> None:
+def _sync_window_rows(db: Session, league_id: int, nhl: Universe, today_et: datetime.date, only_game_id: int | None = None,
+                      deadline: float | None = None) -> bool:
     """Window games (docs/hockey_spec.md 6.5): ingest every day of each open window up to today, then let the window
     engine do whatever is due - open the game at the first kickoff, select counting games, publish the periods that
-    have ended. Each window is isolated: a failure in one never stops the others or the legacy daily games."""
+    have ended. Each window is isolated: a failure in one never stops the others or the legacy daily games.
+
+    `deadline` (a time.monotonic() value) bounds the work one page read does: once it has passed, no further window is
+    started and False is returned; the windows left are picked up, oldest first, by the next read. Everything done so
+    far is committed. Returns True when every due window was handled."""
     import logging
 
     from fantasy_sports.sports.hockey.simulator import window_engine
@@ -869,6 +900,10 @@ def _sync_window_rows(db: Session, league_id: int, nhl: Universe, today_et: date
     ingested: set[datetime.date] = set()
     reports: dict[str, dict] = {}
     for dg in rows:
+        if deadline is not None and time.monotonic() > deadline:
+            logging.getLogger(__name__).info("league %s: catch-up paused at window game %s, the next read continues", league_id, dg.id)
+            db.commit()
+            return False
         last_day = min(dg.calendar_date_end or dg.calendar_date, today_et)
         day = dg.calendar_date
         while day <= last_day:
@@ -904,9 +939,16 @@ def _sync_window_rows(db: Session, league_id: int, nhl: Universe, today_et: date
             _record_tick_error(db, dg, e)
         db.commit()
     db.commit()
+    return True
 
 
-def auto_sync_league_scoreboard(db: Session, league_id: int) -> None:
+# How long one page read may spend catching a league up before it answers with what is done so far. After days with no
+# visits (or the site down) the backlog can be many days of NHL games; spread over a few reads, each page stays quick.
+# Applies on the hosted site only (VERCEL is set there), so local runs and the smoke tests still catch up in one call.
+READ_SYNC_BUDGET_SECONDS: float | None = float(os.environ.get("READ_SYNC_BUDGET_SECONDS", "10")) if os.environ.get("VERCEL") else None
+
+
+def auto_sync_league_scoreboard(db: Session, league_id: int, budget_seconds: float | None = READ_SYNC_BUDGET_SECONDS) -> None:
     """Safe, idempotent auto-sync called on read for an NHL league. Ensures schedule alignment, slate ingestion, and simulation."""
     league = db.get(League, league_id)
     if not league or league.series_length_days is None:
@@ -918,6 +960,7 @@ def auto_sync_league_scoreboard(db: Session, league_id: int) -> None:
     if not nhl:
         return
 
+    deadline = time.monotonic() + budget_seconds if budget_seconds is not None else None
     today_et = current_eastern_date()
     max_active_date = today_et
     # Ensure this week's full schedule is seeded so Pecking Order accurately sees all games in the window
@@ -929,14 +972,15 @@ def auto_sync_league_scoreboard(db: Session, league_id: int) -> None:
 
     # Sync active NHL team rosters / AHL callups into the player pool
     try:
-        sync_nhl_roster_callups(db, nhl)
+        sync_nhl_roster_callups_if_stale(db, nhl)
         db.commit()
     except Exception:
         db.rollback()
 
     # Window rows are driven by the window engine; legacy one-row-per-day games (scripts/convert_to_window_rows.py moves
     # unplayed ones to window rows) keep the daily flow below.
-    _sync_window_rows(db, league_id, nhl, today_et)
+    if not _sync_window_rows(db, league_id, nhl, today_et, deadline=deadline):
+        return
 
     # 2. Check unfinalized legacy (one row per day) fantasy games up to max_active_date
     unfinalized_dates = [
@@ -961,6 +1005,8 @@ def auto_sync_league_scoreboard(db: Session, league_id: int) -> None:
     now_utc = service.utcnow()
 
     for sync_date in unfinalized_dates:
+        if deadline is not None and time.monotonic() > deadline:
+            break                        # the rest waits for the next read (everything done so far is committed below)
         # Ingest today's slate if not stored
         try:
             with db.begin_nested():      # savepoint: a failed ingest must not abort the request's transaction
